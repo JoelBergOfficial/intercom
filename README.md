@@ -23,7 +23,9 @@ Build it on the Windows PC itself (a Mac can't build Windows programs):
 First run:
 - **Windows Firewall** asks whether Intercom may use the network. Tick **Private networks** and click Allow. Make sure the Wi-Fi/Ethernet you're on is set to *Private* (Settings → Network & internet → your network → Network profile type), not Public, or phones can't connect.
 - **Microphone access**: Settings → Privacy & security → Microphone → *Let desktop apps access your microphone* must be on (Dante Virtual Soundcard counts as a microphone).
-- **48 kHz**: in Sound settings → the input device → Properties → Advanced, set 48000 Hz. Windows converts other rates, but that adds delay. For Dante Virtual Soundcard, run it in **WDM** mode (not ASIO) and set the channel count you need in its settings.
+- **Dante Virtual Soundcard**: in ASIO mode it shows as *Dante Virtual Soundcard (ASIO)*, with every channel. Set it to 48 kHz in Dante Controller. Only one program can use DVS's ASIO at a time, so close any DAW using it. In WDM mode it shows under its plain name, and the channel count is whatever DVS's WDM setting gives. Started DVS after Intercom? Press **Refresh inputs**.
+- **48 kHz**: for other inputs, set 48000 Hz in Sound settings → the input device → Properties → Advanced. Windows converts other rates, but that adds delay.
+- **Two networks** (e.g. Dante on one card, crew Wi-Fi on another): pick the crew one under *Network phones join on*. The QR code then shows that network's address, the iPhone app finds Intercom there, and devices on the other network can't listen. *All networks* lets anyone on either one listen.
 - If the window is blank, install the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Windows 10/11 usually have it already.
 
 Intercom keeps the PC awake while it runs. Also set Power mode to *Best performance* and turn off sleep for the show. Inputs come through WASAPI, Windows' low-delay audio path. The iPhone app finds a Windows PC over Bonjour too. Windows ignores the voice-priority marking on packets unless an IT policy turns it on, so a dedicated access point matters even more.

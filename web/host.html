@@ -65,6 +65,9 @@
   #url { font-size: 17px; font-weight: 650; -webkit-user-select: text; user-select: text; word-break: break-all; }
   #other { color: var(--dim); font-size: 12px; -webkit-user-select: text; user-select: text; }
   .hint { color: var(--dim); font-size: 12px; line-height: 1.5; }
+  .netrow { display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left; }
+  .netrow label { color: var(--dim); font-size: 12px; }
+  #net { width: 100%; }
 </style>
 </head>
 <body>
@@ -93,6 +96,10 @@
 
   <section class="card join">
     <h2>Join on a phone</h2>
+    <div class="netrow">
+      <label for="net">Network phones join on</label>
+      <select id="net" title="With a network picked, only phones on it can listen, and the QR code shows its address"></select>
+    </div>
     <div id="qr"></div>
     <div id="url"></div>
     <div id="other"></div>
@@ -279,6 +286,7 @@ async function poll() {
   $('go').textContent = state.running ? 'Stop' : 'Start';
   $('go').className = state.running ? 'on' : '';
 
+  fillNetworks();
   const [main, ...rest] = state.urls;
   if (main !== qrFor) {
     qrFor = main;
@@ -287,6 +295,22 @@ async function poll() {
   }
   $('other').textContent = rest.length ? 'Also: ' + rest.map(u => u.replace(/^http:\/\/|\/$/g, '')).join(', ') : '';
 }
+
+let netKey = '';
+function fillNetworks() {
+  const nets = state.networks || [];
+  const key = JSON.stringify([nets, state.network]);
+  if (key === netKey || document.activeElement === $('net')) return;
+  netKey = key;
+  const sel = $('net');
+  sel.innerHTML = '';
+  sel.appendChild(new Option('All networks', ''));
+  for (const n of nets) sel.appendChild(new Option(n.name ? `${n.name}  ·  ${n.ip}` : n.ip, n.ip));
+  if (state.network && !nets.some(n => n.ip === state.network))
+    sel.appendChild(new Option(`${state.network} (not connected)`, state.network));
+  sel.value = state.network || '';
+}
+$('net').onchange = () => { netKey = ''; api('/api/network', { ip: $('net').value }); };
 
 $('go').onclick = () => api(state?.running ? '/api/stop' : '/api/start');
 $('refresh').onclick = async () => { $('refresh').disabled = true; await api('/api/refresh'); mixKey = ''; $('refresh').disabled = false; };

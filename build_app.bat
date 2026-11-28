@@ -19,7 +19,7 @@ if not exist .venv-win\Scripts\python.exe (
 :have_venv
 
 .venv-win\Scripts\python -m pip install -q --upgrade pip
-.venv-win\Scripts\python -m pip install -q sounddevice numpy qrcode pywebview pyinstaller pillow zeroconf || goto :failed
+.venv-win\Scripts\python -m pip install -q sounddevice numpy qrcode pywebview pyinstaller pillow zeroconf psutil || goto :failed
 
 .venv-win\Scripts\python make_icon.py || goto :failed
 .venv-win\Scripts\python -m PyInstaller --noconfirm --clean --log-level WARN Intercom.spec || goto :failed

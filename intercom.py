@@ -28,8 +28,19 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import ipaddress
+
 import numpy as np
-import sounddevice as sd
+
+if sys.platform == "win32":
+    # Dante Virtual Soundcard on Windows usually runs as ASIO, which only sounddevice's ASIO build of PortAudio sees
+    os.environ.setdefault("SD_ENABLE_ASIO", "1")
+try:
+    import sounddevice as sd
+except OSError:                                  # the ASIO build wouldn't load: carry on without ASIO
+    os.environ.pop("SD_ENABLE_ASIO", None)
+    sys.modules.pop("sounddevice", None)
+    import sounddevice as sd
 
 WINDOWS = sys.platform == "win32"
 APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))     # also works inside the packaged app
@@ -97,18 +108,40 @@ class Listener:
 # ---------------------------------------------------------------- audio engine
 
 def input_devices():
-    """{name: (index, channels)} for every audio input.
+    """{name shown in the control screen: (index, channels, audio system)} for every audio input.
 
-    Windows lists each device once per audio system (MME, DirectSound, WASAPI, WDM-KS), MME with names cut to 31
-    letters. We use WASAPI only: full names, and the lowest delay of the dependable ones."""
+    Windows lists each device once per audio system (ASIO, WASAPI, MME, DirectSound, WDM-KS), MME with names cut to
+    31 letters. We show WASAPI under the plain name (lowest delay of the dependable ones), ASIO devices (Dante Virtual
+    Soundcard in ASIO mode) marked "(ASIO)", and anything only another system has, marked with that system."""
     devices = sd.query_devices()
-    wanted = None
-    if WINDOWS:
-        wanted = next((i for i, api in enumerate(sd.query_hostapis()) if "WASAPI" in api["name"]), None)
-    out = {}
-    for i, d in enumerate(devices):
-        if d["max_input_channels"] > 0 and (wanted is None or d["hostapi"] == wanted):
-            out.setdefault(d["name"], (i, d["max_input_channels"]))
+    if not WINDOWS:
+        out = {}
+        for i, d in enumerate(devices):
+            if d["max_input_channels"] > 0:
+                out.setdefault(d["name"], (i, d["max_input_channels"], ""))
+        return out
+    apis = [api["name"] for api in sd.query_hostapis()]
+    short = {"Windows WASAPI": "WASAPI", "ASIO": "ASIO", "MME": "MME", "Windows DirectSound": "DirectSound",
+             "Windows WDM-KS": "WDM-KS"}
+    order = ["ASIO", "WASAPI", "WDM-KS", "DirectSound", "MME"]
+    ins = [(i, d, short.get(apis[d["hostapi"]], apis[d["hostapi"]])) for i, d in enumerate(devices)
+           if d["max_input_channels"] > 0]
+    ins.sort(key=lambda x: order.index(x[2]) if x[2] in order else len(order))
+    out, plain = {}, []
+    for i, d, api in ins:
+        name = d["name"].strip()
+        if name.startswith(("Microsoft Sound Mapper", "Primary Sound Capture")):
+            continue                                  # Windows' "whatever the default is" stand-ins
+        if api == "WASAPI":
+            label = name
+        elif api != "ASIO" and any(p.lower().startswith(name.lower()[:31]) or name.lower().startswith(p.lower())
+                                   for p in plain):
+            continue                                  # the same device WASAPI already shows
+        else:
+            label = f"{name} ({api})"
+        if api != "ASIO":
+            plain.append(name)
+        out.setdefault(label, (i, d["max_input_channels"], api))
     return out
 
 
@@ -146,6 +179,7 @@ class Engine:
         self.streams = {}           # device name -> sd.InputStream
         self.running = False
         self.buffer = "auto"
+        self.network = ""           # IP of the network phones join on; "" = all of them
         self.errors = {}            # mix id -> message
         self.peaks = {}             # mix id -> [L, R] highest level since the control screen last asked
         self.last_audio = {}        # device name -> time of its last callback
@@ -153,7 +187,7 @@ class Engine:
 
     # -- devices
     def devices(self):
-        return [{"name": name, "channels": ch} for name, (_, ch) in input_devices().items()]
+        return [{"name": name, "channels": ch} for name, (_, ch, _api) in input_devices().items()]
 
     def refresh_devices(self):
         """PortAudio only sees devices that existed when it started, so restart it (e.g. after launching DVS)."""
@@ -244,7 +278,7 @@ class Engine:
                 for m in mixes:
                     self.errors[m["id"]] = f"Can't find “{device}”. Is it connected? Try Refresh."
                 continue
-            index, have = found[device]
+            index, have, api = found[device]
             ok = []
             for m in mixes:
                 if last_channel(m) > have:
@@ -256,8 +290,8 @@ class Engine:
             try:
                 extra = None
                 channels = max(last_channel(m) for m in ok)
-                if WINDOWS:
-                    # Windows (WASAPI) mixes or resamples if we ask for anything but the device's own format, so open
+                if api == "WASAPI":
+                    # WASAPI mixes or resamples if we ask for anything but the device's own format, so open
                     # every channel (the callback picks ours out) and let it convert the rate if the device isn't 48 kHz.
                     channels = have
                     extra = wasapi_settings()
@@ -307,7 +341,8 @@ class Engine:
                     "Opening the input… If macOS is asking for microphone access, click Allow."
             elif WINDOWS and error.startswith("Couldn't open"):
                 error += (" Check Settings → Privacy & security → Microphone → “Let desktop apps access your"
-                          " microphone” is on, and the device is set to 48000 Hz in Sound settings.")
+                          " microphone” is on. For an (ASIO) input: set Dante Virtual Soundcard to 48 kHz in Dante"
+                          " Controller and close any other program using it.")
             elif self.running and not error and m["device"] in self.streams \
                     and now - self.last_audio.get(m["device"], now) > 1.0:
                 error = "No audio is coming from this input. Is it still connected?"
@@ -315,14 +350,15 @@ class Engine:
                           "levels": [20 * math.log10(p) if p > 1e-6 else -120.0 for p in peaks]})
         people = [{"name": l.name, "addr": l.addr, "since": l.since, "mix": names.get(l.mix, ""),
                    "kind": getattr(l, "kind", "web")} for l in ls]
-        return {"running": self.running, "buffer": self.buffer, "buffers": list(BUFFERS),
+        return {"running": self.running, "buffer": self.buffer, "buffers": list(BUFFERS), "network": self.network,
                 "mixes": mixes, "listeners": people}
 
     def save(self):
-        save_settings({"mixes": self.mixes, "buffer": self.buffer, "on": self.running})
+        save_settings({"mixes": self.mixes, "buffer": self.buffer, "on": self.running, "network": self.network})
 
     def load(self, s):
         self.buffer = s.get("buffer") if s.get("buffer") in BUFFERS else "auto"
+        self.network = str(s.get("network") or "")
         mixes = s.get("mixes")
         if mixes is None and s.get("device"):          # settings from before there were mixes
             mixes = [{"name": "Mix 1", "device": s["device"], "channel": s.get("channel", 1),
@@ -421,6 +457,45 @@ def lan_ips():
     return sorted(ips) or ["127.0.0.1"]
 
 
+def networks():
+    """[{"ip", "name", "net"}] for each network this computer is on (name: "Wi-Fi", "Ethernet 2", "en0"...)."""
+    out = []
+    try:
+        import psutil
+        up = {n for n, st in psutil.net_if_stats().items() if st.isup}
+        for name, addrs in psutil.net_if_addrs().items():
+            for a in addrs:
+                if a.family == socket.AF_INET and name in up and not a.address.startswith(("127.", "169.254.")):
+                    net = ipaddress.ip_network(f"{a.address}/{a.netmask}", strict=False) if a.netmask else None
+                    out.append({"ip": a.address, "name": name, "net": net})
+    except Exception:
+        out = [{"ip": ip, "name": "", "net": None} for ip in lan_ips() if ip != "127.0.0.1"]
+    return sorted(out, key=lambda n: n["ip"])
+
+
+def chosen_network():
+    """The network picked in the control screen, if it's still there."""
+    return next((n for n in networks() if n["ip"] == ENGINE.network), None) if ENGINE.network else None
+
+
+NET_CACHE = {"t": 0.0, "net": None}
+
+
+def allowed(peer_ip):
+    """With a network picked, only phones on it may listen (so audio stays off e.g. the Dante network)."""
+    if not ENGINE.network or peer_ip in ("127.0.0.1", "::1"):
+        return True
+    if time.time() - NET_CACHE["t"] > 5:          # looking up the networks takes a moment; don't on every packet
+        NET_CACHE["t"], NET_CACHE["net"] = time.time(), chosen_network()
+    net = NET_CACHE["net"]
+    if net is None or net["net"] is None:
+        return True                               # picked network is gone (cable out?): don't lock everyone out
+    try:
+        return ipaddress.ip_address(peer_ip) in net["net"]
+    except ValueError:
+        return True
+
+
 def qr_svg(text):
     import qrcode
     import qrcode.image.svg
@@ -454,6 +529,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
+        if not allowed(self.client_address[0]):
+            return self.send_error(404)
         if path in ("/", "/index.html"):
             self.send((WEB / "listen.html").read_bytes(), "text/html; charset=utf-8")
         elif path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
@@ -468,7 +545,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send((WEB / "host.html").read_bytes(), "text/html; charset=utf-8")
         elif path == "/api/state":
             st = ENGINE.state()
-            st["urls"] = [f"http://{ip}:{SERVER['port']}/" for ip in lan_ips()]
+            nets = networks()
+            st["networks"] = [{"ip": n["ip"], "name": n["name"]} for n in nets]
+            pick = [n["ip"] for n in nets if n["ip"] == ENGINE.network]
+            st["urls"] = [f"http://{ip}:{SERVER['port']}/" for ip in (pick or [n["ip"] for n in nets] or lan_ips())]
             st["devices"] = ENGINE.devices()
             self.send_json(st)
         elif path == "/qr.svg":
@@ -493,6 +573,10 @@ class Handler(BaseHTTPRequestHandler):
             ENGINE.set_buffer(body.get("buffer"))
         elif self.path == "/api/refresh":
             ENGINE.refresh_devices()
+        elif self.path == "/api/network":
+            ENGINE.network = str(body.get("ip") or "")
+            NET_CACHE["t"] = 0.0
+            readvertise()
         else:
             return self.send_error(404)
         ENGINE.save()
@@ -636,7 +720,9 @@ def udp_server(port):
                 data, peer = sock.recvfrom(4096)
             except OSError:
                 data = b""
-            if data[:4] == UDP_HELLO:
+            if data[:4] == UDP_HELLO and not allowed(peer[0]):
+                pass
+            elif data[:4] == UDP_HELLO:
                 try:
                     msg = json.loads(data[4:] or b"{}")
                 except ValueError:
@@ -663,8 +749,7 @@ def udp_server(port):
 def advertise(port):
     """Bonjour, so the phone app finds this Mac without anyone typing an IP address."""
     if sys.platform != "darwin":
-        threading.Thread(target=advertise_zeroconf, args=(port,), daemon=True).start()
-        return None
+        return None                 # zeroconf starts once the saved network is loaded (resume_last_session)
     try:
         name = subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True, text=True).stdout.strip()
         # a little shell minder takes the advert down once we're gone, even if we're killed or crash
@@ -681,10 +766,13 @@ def advertise_zeroconf(port):
     try:
         from zeroconf import ServiceInfo, Zeroconf
         host = socket.gethostname()
-        ips = [ip for ip in lan_ips() if ip != "127.0.0.1"]
+        net = chosen_network()
+        ips = [net["ip"]] if net else [n["ip"] for n in networks()]
+        if not ips:
+            return
         info = ServiceInfo("_intercom._udp.local.", f"{host}._intercom._udp.local.", port=port,
                            addresses=[socket.inet_aton(ip) for ip in ips], server=f"{host}.local.")
-        zc = Zeroconf()
+        zc = Zeroconf(interfaces=ips)
         zc.register_service(info, allow_name_change=True)
         SERVER["zeroconf"] = (zc, info)
     except Exception:
@@ -699,6 +787,17 @@ def stop_advertising():
             zc[0].close()
         except Exception:
             pass
+
+
+def readvertise():
+    """The network changed: advertise on the new one (Windows; the Mac's dns-sd covers every network itself)."""
+    if sys.platform == "darwin" or not SERVER.get("port"):
+        return
+
+    def go():
+        stop_advertising()
+        advertise_zeroconf(SERVER["port"])
+    threading.Thread(target=go, daemon=True).start()
 
 
 class Server(ThreadingHTTPServer):
@@ -723,6 +822,7 @@ def start_server():
 
 def resume_last_session():
     ENGINE.load(load_settings())
+    readvertise()
 
 
 def keep_awake():

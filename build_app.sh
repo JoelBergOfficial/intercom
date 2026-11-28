@@ -10,7 +10,7 @@ if [ ! -x .venv/bin/python ]; then
   echo "Setting up (first time only)..."
   python3 -m venv .venv
 fi
-.venv/bin/python -m pip install -q sounddevice numpy qrcode pywebview pyinstaller pillow
+.venv/bin/python -m pip install -q sounddevice numpy qrcode pywebview pyinstaller pillow psutil
 
 .venv/bin/python make_icon.py
 .venv/bin/python -m PyInstaller --noconfirm --clean --log-level WARN Intercom.spec
