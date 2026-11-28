@@ -1,11 +1,16 @@
 # Builds Intercom.exe on one of GitHub's Windows machines, so no Windows PC is needed.
 # Runs on every push, or by hand: Actions tab -> "Build Windows app" -> Run workflow.
-# The result is under the run's "Artifacts": Intercom-Windows.zip (unzip it, run Intercom\Intercom.exe).
+# Builds from main are published as the "Latest" release on the repository's front page (Releases, on the right):
+#   https://github.com/JoelBergOfficial/intercom/releases/latest  ->  Intercom-Windows.zip
+# Every build is also under its run's "Artifacts" for 90 days.
 name: Build Windows app
 
 on:
   push:
   workflow_dispatch:
+
+permissions:
+  contents: write      # to publish the release
 
 jobs:
   build:
@@ -45,3 +50,18 @@ jobs:
         with:
           name: Intercom-Windows
           path: dist/Intercom
+
+      - name: Publish as the latest release
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Compress-Archive -Path dist\Intercom -DestinationPath Intercom-Windows.zip
+          $when = Get-Date -Format "yyyy-MM-dd HH:mm"
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          gh release delete latest --yes --cleanup-tag 2>$null
+          $global:LASTEXITCODE = 0
+          gh release create latest Intercom-Windows.zip --target "${{ github.sha }}" --latest `
+            --title "Intercom for Windows ($when)" `
+            --notes "Download **Intercom-Windows.zip**, unzip it, and run ``Intercom\Intercom.exe``. Keep the whole Intercom folder together. Built from $sha."
