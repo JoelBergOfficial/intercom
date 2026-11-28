@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111">
+<title>Intercom</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #111; color: #eee;
+    font: 16px -apple-system, system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 28px; padding: 24px env(safe-area-inset-right) 24px env(safe-area-inset-left); user-select: none; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: .02em; color: #aaa; }
+  #btn { width: 220px; height: 220px; border-radius: 50%; border: 0; font-size: 26px; font-weight: 700;
+    background: #2a2a2a; color: #eee; box-shadow: 0 0 0 6px #222 inset; }
+  #btn.on { background: #1f7a4d; box-shadow: 0 0 0 6px #2fb673 inset; }
+  #btn.wait { background: #6b5a1a; box-shadow: 0 0 0 6px #c9a227 inset; }
+  #mixes { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-width: 340px; }
+  #mixes:empty { display: none; }
+  #mixes button { height: 44px; padding: 0 18px; border-radius: 22px; border: 1px solid #333; background: #1b1b1b;
+    color: #bbb; font-size: 16px; font-weight: 600; }
+  #mixes button.sel { background: #1f7a4d; border-color: #2fb673; color: #fff; }
+  #btn small { display: block; font-size: 15px; font-weight: 500; opacity: .85; margin-top: 6px; }
+  #meter { width: 260px; height: 12px; background: #222; border-radius: 6px; overflow: hidden; }
+  #bar { height: 100%; width: 0; background: #2fb673; transition: width 60ms linear; }
+  label { display: flex; align-items: center; gap: 12px; width: 260px; color: #aaa; }
+  input[type=range] { flex: 1; height: 36px; }
+  #name { width: 260px; height: 44px; border-radius: 10px; border: 1px solid #333; background: #1b1b1b;
+    color: #eee; font-size: 17px; padding: 0 14px; text-align: center; }
+  #status { color: #888; font-size: 14px; text-align: center; min-height: 3.9em; }
+</style>
+</head>
+<body>
+  <h1>INTERCOM</h1>
+  <div id="mixes"></div>
+  <button id="btn">Tap to<br>listen</button>
+  <div id="meter"><div id="bar"></div></div>
+  <label>Vol <input id="vol" type="range" min="0" max="2" step="0.01" value="1"></label>
+  <input id="name" placeholder="Your name (e.g. SM, LX op)" autocomplete="off" maxlength="40">
+  <div id="status">Not connected</div>
+
+<script>
+// ---------------------------------------------------------------- jitter buffer
+// Each block is scheduled straight after the previous one, about `target` seconds
+// ahead of "now". The queue is steered toward the target by playing up to 0.5%
+// faster or slower (inaudible), which also soaks up the drift between the Mac's
+// and this device's audio clocks. Only far too much backlog is dropped outright.
+//
+// Auto: every 2 s we look at how much the queue dipped below its average when
+// packets arrived (the network's jitter - a late packet counts by how late it
+// was). The target heads toward the worst dip of the last minute plus a small
+// margin: up straight away, down halfway per step. A dropout bumps the target
+// up and holds it there for a while; repeated dropouts hold longer (5 s, 10 s,
+// 20 s ... 80 s), and that backoff fades after a minute without trouble.
+const GAP_EPS = 0.002;       // less than this queued when a packet lands = we ran dry
+const TRIM = 0.005;          // max playback speed change used for steering (±0.5%)
+const TRIM_GAIN = 0.25;      // speed change per second of queue error
+const AUTO_FLOOR = 0.005, AUTO_CEIL = 0.3, AUTO_START = 0.04;
+const SAFETY = 0.003;        // margin kept above the measured jitter
+const WINDOW_MS = 2000, HISTORY = 30;  // remember the worst jitter of the last minute
+
+let auto = true, target = AUTO_START;
+let avgErr = 0;                          // smoothed (queued - target), seconds
+let win = { min: Infinity, sum: 0, n: 0, gap: false, start: performance.now() };
+let spreads = [];                        // recent per-window jitter
+let holdUntil = 0, strikes = 0, lastStrike = 0;
+let block = 240, pack = 0;
+
+const btn = document.getElementById('btn');
+const bar = document.getElementById('bar');
+const vol = document.getElementById('vol');
+const statusEl = document.getElementById('status');
+const nameEl = document.getElementById('name');
+nameEl.value = localStorage.getItem('intercom-name') || '';
+
+let ctx = null, gain = null, ws = null, rate = 48000, channels = 1;
+
+// ---------------------------------------------------------------- mixes
+let mixList = [], mixId = localStorage.getItem('intercom-mix') || '';
+const mixesEl = document.getElementById('mixes');
+const mixName = () => (mixList.find(m => m.id === mixId) || {}).name || '';
+
+function renderMixes() {
+  mixesEl.innerHTML = '';
+  if (mixList.length < 2) return;                 // only one mix: nothing to choose
+  for (const m of mixList) {
+    const b = document.createElement('button');
+    b.textContent = m.name;
+    b.className = m.id === mixId ? 'sel' : '';
+    b.onclick = () => pickMix(m.id);
+    mixesEl.appendChild(b);
+  }
+}
+
+function pickMix(id) {
+  mixId = id;
+  localStorage.setItem('intercom-mix', id);
+  send({ mix: id });                              // if we're connected, the Mac switches us straight away
+  renderMixes();
+  if (btn.className === 'on') setButton('on');
+}
+
+// before we connect, ask which mixes there are so people can choose first
+async function loadMixes() {
+  if (ws && ws.readyState === 1) return;
+  try {
+    mixList = await (await fetch('/mixes')).json();
+    if (!mixList.some(m => m.id === mixId) && mixList.length) mixId = mixList[0].id;
+    renderMixes();
+  } catch {}
+}
+loadMixes();
+setInterval(loadMixes, 3000);
+let next = 0, on = false, retry = null;
+let stats = { underruns: 0, dropped: 0, peak: 0 };
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+function sendName() {
+  localStorage.setItem('intercom-name', nameEl.value.trim());
+  send({ name: nameEl.value.trim() });
+}
+nameEl.onchange = sendName;
+nameEl.onkeydown = e => { if (e.key === 'Enter') nameEl.blur(); };
+
+// Fewer, bigger messages are kinder to Wi-Fi, but each one waits on the Mac until
+// it's full - so only bundle up to a quarter of our buffer.
+function updatePack() {
+  const want = Math.max(1, Math.min(4, Math.floor(target / 4 / (block / rate))));
+  if (want !== pack) { pack = want; send({ pack }); }
+}
+
+function setBuffer(b) {
+  auto = b === 'auto';
+  if (auto) { target = Math.min(Math.max(target, AUTO_FLOOR), AUTO_CEIL); strikes = 0; holdUntil = 0; spreads = []; }
+  else target = b / 1000;
+  updatePack();
+}
+
+function gapped() {
+  stats.underruns++;
+  win.gap = true;
+  if (!auto) return;
+  const t = performance.now();
+  strikes = Math.min(5, strikes + 1);
+  lastStrike = t;
+  target = Math.min(AUTO_CEIL, target + Math.max(0.01, target * 0.5));
+  holdUntil = t + 5000 * 2 ** (strikes - 1);
+  updatePack();
+}
+
+function autoStep() {
+  const t = performance.now();
+  if (t - win.start < WINDOW_MS) return;
+  if (win.n > 10) spreads.push(win.sum / win.n - win.min);
+  if (spreads.length > HISTORY) spreads.shift();
+  if (strikes && t - lastStrike > 60000) { strikes--; lastStrike = t; }
+  if (auto && !win.gap && spreads.length) {
+    const want = Math.min(AUTO_CEIL, Math.max(AUTO_FLOOR, Math.max(...spreads) * 1.2 + SAFETY));
+    if (want > target) target = want;                                // close call: back off now
+    else if (t > holdUntil) target -= (target - want) * 0.5;         // clean: creep down
+    updatePack();
+  }
+  win = { min: Infinity, sum: 0, n: 0, gap: false, start: t };
+}
+
+// ---------------------------------------------------------------- audio
+
+function silentWavUrl() {
+  // A looping silent <audio> makes iOS treat the page as media playback, so
+  // sound still comes out with the ring/silent switch on silent.
+  const n = 4800, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const s = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  s(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); s(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 48000, true); v.setUint32(28, 96000, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); s(36, 'data'); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+let keepAlive = null;
+
+function start() {
+  if (!ctx) {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback';
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    gain = ctx.createGain();
+    gain.gain.value = +vol.value;
+    gain.connect(ctx.destination);
+    keepAlive = new Audio(silentWavUrl());
+    keepAlive.loop = true;
+  }
+  keepAlive.play().catch(() => {});
+  ctx.resume();
+  on = true;
+  connect();
+}
+
+function stop() {
+  on = false;
+  clearTimeout(retry);
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  if (keepAlive) keepAlive.pause();
+  if (ctx) ctx.suspend();
+  setButton('off');
+  statusEl.textContent = 'Stopped';
+}
+
+function connect() {
+  clearTimeout(retry);
+  if (ws) { ws.onclose = null; ws.close(); }
+  setButton('wait');
+  statusEl.textContent = 'Connecting…';
+  ws = new WebSocket(`ws://${location.host}/ws?mix=${encodeURIComponent(mixId)}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = e => {
+    if (typeof e.data === 'string') {
+      const cfg = JSON.parse(e.data);
+      if (cfg.rate !== rate || cfg.channels !== channels) next = 0;   // format changed: start fresh
+      rate = cfg.rate || rate;
+      channels = cfg.channels || 1;
+      block = cfg.block || block;
+      mixList = cfg.mixes || [];
+      mixId = cfg.mix || '';
+      renderMixes();
+      if (btn.className !== 'on') { pack = 0; sendName(); }
+      setButton('on');
+      setBuffer(cfg.buffer ?? 'auto');
+      return;
+    }
+    play(new Int16Array(e.data));
+  };
+  ws.onclose = () => {
+    if (!on) return;
+    setButton('wait');
+    statusEl.textContent = 'Lost connection — retrying…';
+    retry = setTimeout(connect, 1000);
+  };
+}
+
+function play(pcm) {
+  const now = ctx.currentTime;
+  let ahead = next - now;                 // audio still queued as this packet lands
+  if (ahead < GAP_EPS) {
+    if (next) {
+      // count how late it was, so the jitter estimate covers this stall
+      if (ahead < win.min) win.min = ahead;
+      win.sum += target; win.n++;
+      gapped();
+    }
+    next = now + target;
+    ahead = target;
+    avgErr = 0;
+  } else {
+    if (ahead < win.min) win.min = ahead;
+    win.sum += ahead; win.n++;
+    if (ahead > target + Math.max(0.06, target)) { stats.dropped++; return; }   // way behind: catch up now
+  }
+  autoStep();
+  avgErr += 0.02 * ((ahead - target) - avgErr);
+  const speed = 1 + Math.max(-TRIM, Math.min(TRIM, avgErr * TRIM_GAIN));
+
+  // samples arrive interleaved (L R L R ...) when stereo
+  const frames = pcm.length / channels;
+  const b = ctx.createBuffer(channels, frames, rate);
+  let peak = 0;
+  for (let c = 0; c < channels; c++) {
+    const d = b.getChannelData(c);
+    for (let i = 0, j = c; i < frames; i++, j += channels) {
+      const x = pcm[j] / 32768;
+      d[i] = x;
+      const a = x < 0 ? -x : x;
+      if (a > peak) peak = a;
+    }
+  }
+  if (peak > stats.peak) stats.peak = peak;
+  const src = ctx.createBufferSource();
+  src.buffer = b;
+  src.playbackRate.value = speed;
+  src.connect(gain);
+  src.start(next);
+  next += b.duration / speed;
+}
+
+function setButton(state) {
+  btn.className = state === 'off' ? '' : state;
+  const sub = mixList.length > 1 && mixName() ? `<small></small>` : '';
+  btn.innerHTML = (state === 'on' ? 'Listening' : state === 'wait' ? 'Connecting' : 'Tap to<br>listen') + sub;
+  if (sub) btn.querySelector('small').textContent = mixName();
+}
+
+btn.onclick = () => (on ? stop() : start());
+vol.oninput = () => { if (gain) gain.gain.value = +vol.value; };
+
+// iOS suspends audio when the page is hidden; pick back up when it returns.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && on) {
+    ctx.resume();
+    keepAlive.play().catch(() => {});
+    if (!ws || ws.readyState > 1) connect();
+  }
+});
+
+setInterval(() => {
+  const db = stats.peak > 0 ? 20 * Math.log10(stats.peak) : -60;
+  bar.style.width = Math.max(0, Math.min(100, (db + 60) / 60 * 100)) + '%';
+  stats.peak *= 0.5;
+  if (on && ws && ws.readyState === 1 && btn.className === 'on') {
+    // queue + this device's output + waiting to fill a message + the Mac's capture block
+    const out = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
+    const delay = target + avgErr + out + (pack + 1) * block / rate;
+    statusEl.textContent =
+      `Delay ≈ ${Math.round(delay * 1000)} ms on this device` +
+      `\nBuffer ${Math.round(target * 1000)} ms${auto ? ' (auto)' : ''} · ${channels === 2 ? 'Stereo' : 'Mono'}` +
+      `\nGaps ${stats.underruns} · Skips ${stats.dropped}`;
+    statusEl.style.whiteSpace = 'pre-line';
+  }
+}, 100);
+</script>
+</body>
+</html>
